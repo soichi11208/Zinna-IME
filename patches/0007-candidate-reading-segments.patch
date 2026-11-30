@@ -1,0 +1,86 @@
+--- a/src/protocol/candidate_window.proto
++++ b/src/protocol/candidate_window.proto
+@@ -190,6 +190,13 @@
+   // The number of segments for logging.
+   // If the candidate is "今日は|晴れ", the number of segments is 2.
+   optional int32 num_segments_in_candidate = 7;
++  // Zinna: keep each content reading separate from its particles/auxiliaries.
++  // These are readings of the active conversion segment, not the whole preedit.
++  message ReadingSegment {
++    optional string key = 1;
++    optional string content_key = 2;
++  }
++  repeated ReadingSegment reading_segments = 8;
+   // Debug log for this candidate word.
+   optional string log = 100;
+ }
+@@ -209,6 +216,8 @@
+   repeated CandidateWord candidates = 2;
+   // Category of the candidates.
+   optional Category category = 3 [default = CONVERSION];
++  // Zinna: the input reading against which the candidates were generated.
++  optional string input_key = 4;
+ }
+ 
+ message CandidateWindow {
+--- a/src/engine/engine_output.cc
++++ b/src/engine/engine_output.cc
+@@ -104,6 +104,18 @@
+   }
+   candidate_word_proto->set_value(segment_candidate.value);
+ 
++  if (segment_candidate.inner_segment_boundary.empty()) {
++    auto* reading = candidate_word_proto->add_reading_segments();
++    reading->set_key(segment_candidate.key);
++    reading->set_content_key(segment_candidate.content_key);
++  } else {
++    for (const auto& inner : segment_candidate.inner_segments()) {
++      auto* reading = candidate_word_proto->add_reading_segments();
++      reading->set_key(inner.GetKey());
++      reading->set_content_key(inner.GetContentKey());
++    }
++  }
++
+   commands::Annotation annotation;
+   if (FillAnnotation(segment_candidate, &annotation)) {
+     *candidate_word_proto->mutable_annotation() = annotation;
+@@ -250,6 +262,7 @@
+                            const commands::Category category,
+                            commands::CandidateList* candidate_list_proto) {
+   candidate_list_proto->set_category(category);
++  candidate_list_proto->set_input_key(segment.key());
+   FillAllCandidateWordsInternal(segment, candidate_list,
+                                 candidate_list.focused_id(),
+                                 candidate_list_proto);
+--- a/src/android/jni/mozcjni.cc
++++ b/src/android/jni/mozcjni.cc
+@@ -65,10 +65,9 @@
+ // 78KB of protobuf, against 9 candidates actually shown and 250 bytes of everything else. Every
+ // keystroke was serializing that, copying it over JNI, and parsing it back into 200 Java objects.
+ //
+-// The client reads exactly two fields of each entry — `id`, and whether `key` differs from what
+-// was typed, which is how a prediction is told from a plain conversion. Everything else in there
+-// (the value, annotations, attributes, debug logs) is already available from `candidate_window`
+-// for the candidates being displayed, or is not used at all. The two debug-only lists go entirely.
++// The client needs candidate IDs, attributes and per-segment readings to distinguish exact
++// content words from predictions. Values and annotations come from `candidate_window`; debug
++// logs and the two debug-only lists are not used.
+ //
+ // This trims the message; it does not change what the app can compute from it.
+ void TrimOutputForClient(mozc::commands::Output* output) {
+@@ -89,6 +88,7 @@
+     // one the system dictionary produced, which it needs to rank them apart. They are a handful of
+     // enum values, so they cost nothing next to the values and annotations being dropped.
+     const auto attributes = word.attributes();
++    const auto reading_segments = word.reading_segments();
+     word.Clear();
+     if (had_id) {
+       word.set_id(id);
+@@ -97,6 +97,7 @@
+       word.set_key(std::move(key));
+     }
+     *word.mutable_attributes() = attributes;
++    *word.mutable_reading_segments() = reading_segments;
+   }
+ }
+ 

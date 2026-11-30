@@ -12,6 +12,53 @@ import org.junit.Test
  */
 class CandidateOrderTest {
 
+    @Test
+    fun predictionAndOtherCandidateCapsAreIndependent() {
+        val raw = (0 until 47).map { MozcSession.Candidate(it, "candidate$it") }
+        fun tier(id: Int) = when {
+            id < 5 -> CandidateTier.MOZC_PREDICTED
+            id < 7 -> CandidateTier.DICTIONARY_PREDICTED
+            id == 46 -> CandidateTier.TYPING_CORRECTION
+            else -> CandidateTier.MOZC_EXACT
+        }
+        for (shortInput in listOf(false, true)) {
+            val (ordered, focused) = byTier(
+                raw, focusedId = 7, preferPredictions = shortInput,
+                maxPredictions = 3, maxOtherCandidates = 36, tierOf = ::tier,
+            )
+            assertEquals(39, ordered.size)
+            assertEquals(3, ordered.count { it.id < 7 })
+            assertEquals((7 until 43).toList(), ordered.filter { it.id >= 7 }.map { it.id })
+            assertEquals(listOf(0, 1, 2), ordered.filter { it.id < 7 }.map { it.id })
+            assertEquals(7, ordered[focused].id)
+            val (_, removedFocus) = byTier(
+                raw, focusedId = 5, preferPredictions = shortInput,
+                maxPredictions = 3, maxOtherCandidates = 36, tierOf = ::tier,
+            )
+            assertEquals(-1, removedFocus)
+        }
+    }
+
+    @Test
+    fun predictionsArePromotedOnlyForOneThroughThreeInputCharacters() {
+        assertFalse(prefersPredictions(""))
+        for (reading in listOf("で", "でん", "でんわ")) {
+            assertTrue(reading, prefersPredictions(reading))
+        }
+        assertFalse(prefersPredictions("でんわを"))
+        assertFalse(prefersPredictions("きょうはてんきがいい"))
+        assertTrue(prefersPredictions("𠮷あい"))
+        val raw = candidates("一致", "補正", "予測1", "辞書予測", "辞書一致", "予測2")
+        val tiers = listOf(
+            CandidateTier.MOZC_EXACT, CandidateTier.TYPING_CORRECTION,
+            CandidateTier.MOZC_PREDICTED, CandidateTier.DICTIONARY_PREDICTED,
+            CandidateTier.DICTIONARY_EXACT, CandidateTier.MOZC_PREDICTED,
+        )
+        val (ordered, focused) = byTier(raw, focusedId = 0, preferPredictions = true) { tiers[it] }
+        assertEquals(listOf("予測1", "予測2", "辞書予測", "一致", "辞書一致", "補正"), ordered.map { it.text })
+        assertEquals(3, focused)
+    }
+
     private fun candidates(vararg text: String) =
         text.mapIndexed { i, t -> MozcSession.Candidate(i, t) }
 

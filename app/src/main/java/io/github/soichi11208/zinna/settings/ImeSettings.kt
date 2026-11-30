@@ -24,24 +24,23 @@ class ImeSettings(context: Context) {
 
     private val backgroundDir = File(context.applicationContext.filesDir, BACKGROUND_DIR)
 
+    init {
+        // Earlier experimental builds extracted a large model outside the APK. Removing the
+        // feature must also reclaim that private cache when an installed copy is upgraded.
+        if (!prefs.getBoolean(KEY_LEGACY_MODEL_REMOVED, false)) {
+            val modelDir = File(context.applicationContext.noBackupFilesDir, "zenzai")
+            val removed = !modelDir.exists() || modelDir.deleteRecursively()
+            prefs.edit().apply {
+                prefs.all.keys.filter { it.startsWith("zenzai_") }.forEach { remove(it) }
+                if (removed) putBoolean(KEY_LEGACY_MODEL_REMOVED, true)
+            }.apply()
+        }
+    }
+
     /** Forces a true-black panel. On OLED those pixels are switched off entirely. */
     var pureBlack: Boolean
         get() = prefs.getBoolean(KEY_PURE_BLACK, false)
         set(value) = prefs.edit().putBoolean(KEY_PURE_BLACK, value).apply()
-
-    var zenzaiPlusEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ZENZAI_PLUS, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_ZENZAI_PLUS, value).apply()
-            bumpRevision()
-        }
-
-    var zenzaiMozcEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ZENZAI_MOZC, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_ZENZAI_MOZC, value).apply()
-            bumpRevision()
-        }
 
     /** How strongly the background image shows through, 0f–1f. */
     var backgroundOpacity: Float
@@ -149,9 +148,8 @@ class ImeSettings(context: Context) {
     companion object {
         /** Also the name [io.github.soichi11208.zinna.mozc.ProfileBackup] stores these under. */
         const val NAME = "ime_settings"
+        private const val KEY_LEGACY_MODEL_REMOVED = "legacy_model_removed"
         private const val KEY_PURE_BLACK = "pure_black"
-        private const val KEY_ZENZAI_PLUS = "zenzai_plus_enabled"
-        private const val KEY_ZENZAI_MOZC = "zenzai_mozc_enabled"
         private const val KEY_BACKGROUND_OPACITY = "background_opacity"
         private const val KEY_REVISION = "revision"
         const val BACKGROUND_DIR = "backgrounds"

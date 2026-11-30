@@ -190,6 +190,13 @@ message CandidateWord {
   // The number of segments for logging.
   // If the candidate is "今日は|晴れ", the number of segments is 2.
   optional int32 num_segments_in_candidate = 7;
+  // Zinna: keep each content reading separate from its particles/auxiliaries.
+  // These are readings of the active conversion segment, not the whole preedit.
+  message ReadingSegment {
+    optional string key = 1;
+    optional string content_key = 2;
+  }
+  repeated ReadingSegment reading_segments = 8;
   // Debug log for this candidate word.
   optional string log = 100;
 }
@@ -209,6 +216,8 @@ message CandidateList {
   repeated CandidateWord candidates = 2;
   // Category of the candidates.
   optional Category category = 3 [default = CONVERSION];
+  // Zinna: the input reading against which the candidates were generated.
+  optional string input_key = 4;
 }
 
 message CandidateWindow {

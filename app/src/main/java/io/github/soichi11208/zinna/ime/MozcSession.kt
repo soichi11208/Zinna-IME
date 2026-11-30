@@ -5,6 +5,7 @@ import io.github.soichi11208.zinna.keyboard.InputStyle
 import io.github.soichi11208.zinna.mozc.MozcEngine
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoConfig.Config
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCandidateWindow.CandidateAttribute
+import org.mozc.android.inputmethod.japanese.protobuf.ProtoCandidateWindow.CandidateWord
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.CompositionMode
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.Context as MozcContext
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.Input
@@ -45,8 +46,6 @@ class MozcSession(context: Context) {
          * "nothing to do" silently swallows the keystroke.
          */
         val consumed: Boolean = false,
-        /** Original kana even when conversion has replaced the visible preedit with kanji. */
-        val preeditReading: String = "",
     ) {
         val hasComposition: Boolean get() = preedit.isNotEmpty()
     }
@@ -54,8 +53,10 @@ class MozcSession(context: Context) {
     data class Candidate(val id: Int, val text: String)
 
     private companion object {
-        /** How many candidates to ask mozc for at once. */
-        const val CANDIDATE_PAGE_SIZE = 36
+        const val MAX_PREDICTIONS = 3
+        const val MAX_OTHER_CANDIDATES = 36
+        /** Fetch room for both groups; their separate caps are applied after classification. */
+        const val CANDIDATE_PAGE_SIZE = MAX_PREDICTIONS + MAX_OTHER_CANDIDATES
     }
 
     private var currentStyle: InputStyle? = null
@@ -83,10 +84,8 @@ class MozcSession(context: Context) {
             .setMixedConversion(true)
             .setUpdateInputModeFromSurroundingText(false)
             .setAutoPartialSuggestion(true)
-            // Upstream's default is 9, which is a page for a desktop candidate window and too few
-            // for a strip the user can scroll and expand. The cost is a slightly longer
-            // candidate_window in each response; the field that actually dominated the payload,
-            // all_candidate_words, is trimmed at the JNI boundary instead.
+            // Fetch a combined page, then keep at most three predictions and 36 other candidates.
+            // This does not limit how many candidates the predictor generates internally.
             .setCandidatePageSize(CANDIDATE_PAGE_SIZE)
             .setSpaceOnAlphanumeric(Request.SpaceOnAlphanumeric.SPACE_OR_CONVERT_COMMITTING_COMPOSITION)
             .setCrossingEdgeBehavior(Request.CrossingEdgeBehavior.COMMIT_WITHOUT_CONSUMING)
@@ -217,7 +216,8 @@ class MozcSession(context: Context) {
      * Sorts every displayed candidate into one of [CandidateTier]'s buckets.
      *
      * Three facts come out of `all_candidate_words`, which lists every candidate the engine built:
-     * `key` is set only when the candidate's reading differs from what was typed, the
+     * `reading_segments` and `input_key` identify the content readings within the active segment;
+     * the legacy `key` is a content reading, not a full input reading. The
      * USER_DICTIONARY attribute marks the ones that came from words the user supplied rather than
      * from the system dictionary, and TYPING_CORRECTION marks a reading the engine believes was
      * mistyped. None of the three is available from the displayed list on its own.
@@ -229,19 +229,13 @@ class MozcSession(context: Context) {
      * invisible; exempting it from the bands altogether went too far the other way, and 死後の rose
      * to second place for a correctly typed しごと.
      */
-    private fun Output.tiersById(reading: String): Map<Int, CandidateTier> {
+    private fun Output.tiersById(): Map<Int, CandidateTier> {
         if (!hasAllCandidateWords()) return emptyMap()
         val tiers = HashMap<Int, CandidateTier>()
         for (word in allCandidateWords.candidatesList) {
-            val corrected =
-                word.attributesList.contains(CandidateAttribute.TYPING_CORRECTION)
-            val extends = word.hasKey() && word.key != reading
-            val fromDictionary =
-                word.attributesList.contains(CandidateAttribute.USER_DICTIONARY)
-            tiers[word.id] = CandidateTier.of(
-                exact = !extends,
-                fromDictionary = fromDictionary,
-                corrected = corrected,
+            tiers[word.id] = candidateTier(
+                word,
+                if (allCandidateWords.hasInputKey()) allCandidateWords.inputKey else null,
             )
         }
         return tiers
@@ -249,17 +243,16 @@ class MozcSession(context: Context) {
 
     private fun Output.toState(): State {
         val preeditText = StringBuilder()
-        val preeditReading = StringBuilder()
+        val inputReading = StringBuilder()
         var cursor = 0
         if (hasPreedit()) {
             preedit.segmentList.forEach {
                 preeditText.append(it.value)
-                preeditReading.append(if (it.hasKey()) it.key else it.value)
+                inputReading.append(if (it.hasKey()) it.key else it.value)
             }
             cursor = preedit.cursor
         }
 
-        val reading = preeditText.toString()
         val raw = if (hasCandidateWindow()) {
             candidateWindow.candidateList.map { Candidate(it.id, it.value) }
         } else {
@@ -271,8 +264,11 @@ class MozcSession(context: Context) {
             null
         }
 
-        val tiers = tiersById(reading)
-        val (candidates, focused) = byTier(raw, focusedId) { id ->
+        val tiers = tiersById()
+        val (candidates, focused) = byTier(
+            raw, focusedId, preferPredictions = prefersPredictions(inputReading.toString()),
+            maxPredictions = MAX_PREDICTIONS, maxOtherCandidates = MAX_OTHER_CANDIDATES,
+        ) { id ->
             tiers[id] ?: CandidateTier.MOZC_EXACT
         }
 
@@ -283,9 +279,51 @@ class MozcSession(context: Context) {
             candidates = candidates,
             focusedCandidateIndex = focused,
             consumed = consumed,
-            preeditReading = preeditReading.toString(),
         )
     }
+}
+
+/** Classifies against the active Mozc segment, independently of the displayed preedit. */
+internal fun candidateTier(word: CandidateWord, inputKey: String?): CandidateTier {
+    val exact = if (inputKey != null && word.readingSegmentsCount > 0) {
+        contentReadingsMatch(inputKey, word.readingSegmentsList)
+    } else {
+        // Legacy/missing metadata cannot establish a match for a differing content reading.
+        !word.hasKey()
+    }
+    return CandidateTier.of(
+        exact = exact,
+        fromDictionary = word.attributesList.contains(CandidateAttribute.USER_DICTIONARY),
+        corrected = word.attributesList.contains(CandidateAttribute.TYPING_CORRECTION),
+    )
+}
+
+/**
+ * Checks each content word at its own input offset, advancing over Mozc's functional-word span.
+ * A candidate may predict a particle/auxiliary after an already complete content word, but any
+ * additional or changed content reading belongs to the prediction/correction bands. Functional
+ * readings already typed must also agree; they cannot be silently replaced or skipped.
+ */
+internal fun contentReadingsMatch(
+    input: String,
+    segments: List<CandidateWord.ReadingSegment>,
+): Boolean {
+    if (segments.isEmpty()) return false
+    var offset = 0
+    for (segment in segments) {
+        val key = segment.key
+        val content = segment.contentKey.ifEmpty { key }
+        if (key.isEmpty() || !key.startsWith(content)) return false
+        val available = input.length - offset
+        if (available < content.length ||
+            !input.regionMatches(offset, content, 0, content.length)) return false
+        val typedLength = minOf(available, key.length)
+        if (!input.regionMatches(
+                offset + content.length, key, content.length, typedLength - content.length,
+            )) return false
+        offset += key.length
+    }
+    return offset >= input.length
 }
 
 /**
@@ -324,6 +362,7 @@ internal enum class CandidateTier {
 
 /**
  * Groups the candidates into [CandidateTier] bands, keeping the engine's order inside each.
+ * For short input, predictions precede exact conversions; corrections remain below both.
  *
  * A stable partition, not a re-ranking: the order within a band is the product of a language model
  * and this user's own learning, which this has no business second-guessing. All it decides is which
@@ -338,11 +377,36 @@ internal enum class CandidateTier {
 internal fun byTier(
     candidates: List<MozcSession.Candidate>,
     focusedId: Int?,
+    preferPredictions: Boolean = false,
+    maxPredictions: Int = Int.MAX_VALUE,
+    maxOtherCandidates: Int = Int.MAX_VALUE,
     tierOf: (Int) -> CandidateTier,
 ): Pair<List<MozcSession.Candidate>, Int> {
     val ordered =
         if (candidates.size < 2) candidates
-        else candidates.sortedBy { tierOf(it.id).ordinal }
-    val focused = focusedId?.let { id -> ordered.indexOfFirst { it.id == id } } ?: -1
-    return ordered to focused
+        else candidates.sortedBy {
+            val tier = tierOf(it.id)
+            if (!preferPredictions) tier.ordinal else when (tier) {
+                CandidateTier.MOZC_PREDICTED -> 0
+                CandidateTier.DICTIONARY_PREDICTED -> 1
+                CandidateTier.MOZC_EXACT -> 2
+                CandidateTier.DICTIONARY_EXACT -> 3
+                CandidateTier.TYPING_CORRECTION -> 4
+            }
+        }
+    var predictionCount = 0
+    var otherCount = 0
+    val limited = ordered.filter {
+        when (tierOf(it.id)) {
+            CandidateTier.MOZC_PREDICTED, CandidateTier.DICTIONARY_PREDICTED ->
+                predictionCount++ < maxPredictions
+            else -> otherCount++ < maxOtherCandidates
+        }
+    }
+    val focused = focusedId?.let { id -> limited.indexOfFirst { it.id == id } } ?: -1
+    return limited to focused
 }
+
+/** Count the complete input reading, so a short focused segment of a long phrase is not promoted. */
+internal fun prefersPredictions(inputReading: String): Boolean =
+    inputReading.codePointCount(0, inputReading.length) in 1..3
